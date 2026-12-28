@@ -1,0 +1,29 @@
+# One-command demo:  docker compose up --build   →   http://localhost:8080
+# Sign in with a demo account shown on the sign-in page.
+services:
+  warehouse-mapper:
+    build: .
+    image: warehouse-mapper:latest
+    ports:
+      - "8080:8080"
+    environment:
+      DEMO_MODE: "1"            # sample warehouses + demo accounts "admin" and "worker"
+      DEMO_RESET_MINUTES: "60"  # put the sample data back every hour (0 = never)
+      # Production instead of demo: remove DEMO_MODE and set
+      # ADMIN_USERNAME: admin
+      # ADMIN_PASSWORD: change-me-to-something-long
+      # COOKIE_SECURE: "1"        # behind HTTPS
+      # TRUST_PROXY: "1"          # behind a reverse proxy that sets X-Forwarded-*
+    volumes:
+      - warehouse-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  warehouse-data:

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f2a37">
+  <title>WarehouseMapper</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <script src="js/theme.js"></script>
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <button class="icon-btn only-mobile" id="btn-menu" aria-label="Warehouses and box defaults">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9l9-5 9 5v11H3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><rect x="7" y="12" width="4" height="4" fill="currentColor"/><rect x="13" y="12" width="4" height="4" fill="currentColor"/><rect x="10" y="7.5" width="4" height="3.5" fill="currentColor"/></svg>
+      <span>WarehouseMapper</span>
+    </div>
+    <div class="search" id="search-box">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <input id="search" type="search" placeholder="Find a product by code or description" autocomplete="off" enterkeyhint="search" aria-label="Search products">
+      <div class="search-results" id="search-results" hidden></div>
+    </div>
+    <span id="sync" class="sync" title="Sync status"><i></i><span>…</span></span>
+    <button id="btn-theme" class="icon-btn" title="Switch to dark mode" aria-label="Switch to dark mode">
+      <svg viewBox="0 0 24 24" class="ic-moon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg viewBox="0 0 24 24" class="ic-sun" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
+    <button id="btn-data" class="icon-btn" title="Export, import and API" aria-label="Export, import and API">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 19h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <nav class="nav only-desktop" id="nav-side"></nav>
+      <section class="side-sec">
+        <div class="side-head"><h2>Warehouses</h2><button class="icon-btn sm" id="wh-new" title="New warehouse" aria-label="New warehouse">+</button></div>
+        <ul class="wh-list" id="wh-list"></ul>
+      </section>
+      <section class="side-sec um-sec" id="um-sec" hidden>
+        <div class="side-head"><h2>Not mapped yet</h2><span class="muted small" id="um-count"></span></div>
+        <p class="side-hint">In the inventory but not on the map. Drag each onto the map, or tap it and then tap the map.</p>
+        <ul class="bt-list" id="um-list"></ul>
+      </section>
+      <section class="side-sec">
+        <div class="side-head"><h2>Doors</h2></div>
+        <p class="side-hint">Drag a door onto the map, then resize it like an area.</p>
+        <ul class="bt-list" id="door-list"></ul>
+        <div class="side-head" style="margin-top:12px"><h2>Box defaults</h2><button class="icon-btn sm" id="bt-new" title="New box default" aria-label="New box default">+</button></div>
+        <p class="side-hint">Drag a box onto the map, or tap it and then tap the map.</p>
+        <ul class="bt-list" id="bt-list"></ul>
+      </section>
+    </aside>
+    <div class="scrim" id="scrim"></div>
+
+    <main id="main">
+      <section class="view" id="view-map">
+        <div class="toolbar map-toolbar">
+          <div class="wh-title"><b id="map-title"></b><button class="icon-btn sm" id="wh-settings" title="Warehouse settings" aria-label="Warehouse settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button></div>
+          <div class="seg" role="group" aria-label="Map mode"><button id="mode-2d" aria-pressed="true">2D</button><button id="mode-3d" aria-pressed="false">3D</button></div>
+          <div class="floors" id="floors"></div>
+          <span class="spacer"></span>
+          <span class="hl-chip" id="hl-chip" hidden></span>
+          <button class="btn ghost small" id="map-fit">Fit</button>
+        </div>
+        <div class="canvas-wrap" id="map-wrap">
+          <canvas id="map2d"></canvas>
+          <div id="map3d" class="map3d" hidden></div>
+          <div id="map-tip" class="map-tip" hidden></div>
+          <div class="hl-chip grp-chip" id="grp-chip" hidden></div>
+          <div class="armed" id="armed" hidden></div>
+          <div class="map-empty" id="map-empty" hidden></div>
+        </div>
+      </section>
+
+      <section class="view scroll" id="view-inventory">
+        <div class="toolbar">
+          <input id="inv-filter" type="search" placeholder="Filter by code or description" class="input">
+          <select id="inv-wh" class="input sel"></select>
+          <label class="check"><input type="checkbox" id="inv-low"> Low stock</label>
+          <span class="spacer"></span>
+          <button class="btn small" id="inv-import">Import CSV</button>
+          <button class="btn ghost small" id="inv-csv">Export CSV</button>
+        </div>
+        <div id="inv-summary" class="summary"></div>
+        <div id="inv-list"></div>
+      </section>
+
+      <section class="view scroll" id="view-products">
+        <div class="toolbar">
+          <input id="prod-filter" type="search" placeholder="Filter by code or description" class="input">
+          <span class="spacer"></span>
+          <button class="btn" id="prod-new">+ Product</button>
+          <button class="btn ghost small" id="prod-csv">Export CSV</button>
+        </div>
+        <div id="prod-list"></div>
+      </section>
+
+      <section class="view scroll" id="view-ledger">
+        <div class="toolbar">
+          <span class="muted small">Every box count change is logged here. Your ERP can read it from <code>/api/v1/movements?since=&lt;seq&gt;</code>.</span>
+          <span class="spacer"></span>
+          <button class="btn ghost small" id="mv-csv">Export CSV</button>
+        </div>
+        <div id="mv-list"></div>
+      </section>
+
+      <div class="um-banner" id="um-banner" hidden></div>
+      <aside class="panel" id="panel">
+        <div class="panel-grip" id="panel-grip"></div>
+        <button class="icon-btn panel-close" id="panel-close" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+        <div id="panel-body"></div>
+      </aside>
+    </main>
+  </div>
+
+  <nav class="tabs only-mobile" id="nav-bottom"></nav>
+
+  <dialog id="dlg">
+    <form method="dialog" id="dlg-form" novalidate>
+      <h2 id="dlg-title"></h2>
+      <div id="dlg-body"></div>
+      <p class="error" id="dlg-error" role="alert"></p>
+      <div class="dlg-actions" id="dlg-actions"></div>
+    </form>
+  </dialog>
+
+  <div class="drag-ghost" id="drag-ghost" hidden></div>
+  <input type="file" id="file-import" accept="application/json,.json" hidden>
+  <div id="toast" class="toast" role="status"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
