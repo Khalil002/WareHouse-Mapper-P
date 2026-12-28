@@ -50,33 +50,54 @@ The sample data resets every hour. To stop the demo and delete its data, run `do
 For real use: an empty app with no demo accounts and no resets.
 
 1. If you ran the demo, delete its data first: `docker compose down -v`
-2. In `docker-compose.yml`, replace the `environment` block with:
+2. Create a file named `.env` next to `docker-compose.yml`:
 
-   ```yaml
-   environment:
-     DEMO_MODE: "0"
-     ADMIN_PASSWORD: "choose-a-long-password"
+   ```bash
+   DEMO_MODE=0
+   ADMIN_PASSWORD='choose-a-long-password'
+   POSTGRES_PASSWORD='choose-another-long-password'
    ```
 
 3. Start it: `docker compose up --build -d`
 4. Open **http://localhost:8080**, sign in as `admin` and create your first warehouse.
 
-If you leave out `ADMIN_PASSWORD`, a random one is printed once in `docker compose logs`, and you choose a new one when you first sign in. There is no public sign-up: only admins create accounts.
+If you leave out `ADMIN_PASSWORD`, a random one is printed once in `docker compose logs`, and you choose a new one when you first sign in. There is no public sign-up: only admins create accounts. `POSTGRES_PASSWORD` is set when the database is first created; changing it in `.env` later does not change it in the database.
 
 Before opening it to the internet, put it behind HTTPS with a reverse proxy such as Caddy or nginx, and set `COOKIE_SECURE` and `TRUST_PROXY`.
 
-| Variable | Default | Purpose |
+| Setting in `.env` | Default | Purpose |
 | --- | --- | --- |
+| `DEMO_MODE` | `1` | `0` for real use |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / generated | First admin account |
-| `PORT` | `8080` | Port the server listens on |
-| `DATA_DIR` | `./data` (`/data` in Docker) | Where data and accounts are stored |
+| `POSTGRES_PASSWORD` | a demo password | Database password |
 | `COOKIE_SECURE` | `0` | Set to `1` when served over HTTPS |
 | `TRUST_PROXY` | `0` | Set to `1` behind a reverse proxy |
 | `WEBHOOK_URL` | none | Receives a POST for every movement |
 
-The remaining options are in [server/config.js](server/config.js).
+The app has a few more options, listed in [server/config.js](server/config.js).
 
-**Without Docker** (Node.js 20 or newer, nothing to install): `ADMIN_PASSWORD="choose-a-long-password" npm start`, or `npm run demo` for the demo.
+**Back up** everything, including accounts:
+
+```bash
+docker compose exec -T db pg_dump -U warehouse --clean --if-exists warehouse > backup.sql
+```
+
+**Restore** it:
+
+```bash
+docker compose stop warehouse-mapper
+docker compose exec -T db psql -v ON_ERROR_STOP=1 --single-transaction -U warehouse warehouse < backup.sql
+docker compose start warehouse-mapper
+```
+
+**Without Docker** you need Node.js 20 or newer and an empty PostgreSQL database (tested with version 17). The tables are created on first start.
+
+```bash
+npm ci --omit=dev
+DATABASE_URL="postgres://user:password@localhost:5432/warehouse" ADMIN_PASSWORD="choose-a-long-password" npm start
+```
+
+For the demo, use `npm run demo` instead of `npm start`.
 
 ## 4. Architecture and technology
 
@@ -84,11 +105,11 @@ The remaining options are in [server/config.js](server/config.js).
 | --- | --- |
 | Front end | Vanilla JavaScript (ES modules), no build step |
 | 2D / 3D | HTML Canvas / three.js |
-| Server | Node.js `http`, no npm dependencies at runtime |
+| Server | Node.js `http`, no framework; the only runtime dependency is the `pg` driver |
 | Live updates | Server-Sent Events |
-| Storage | JSON files, written atomically |
+| Database | PostgreSQL 17, plain SQL |
 | Packaging | Docker and Docker Compose |
-| Tests | Node's built-in test runner: `npm test` |
+| Tests | Node's built-in test runner. `npm test` starts a temporary PostgreSQL in Docker |
 
 ```mermaid
 flowchart LR
@@ -100,8 +121,9 @@ flowchart LR
   subgraph Server[Node.js server]
     Sec[Security and sign-in] --> API[REST API]
     API --> M2[Shared model]
-    M2 --> DB[(JSON files)]
   end
+  M2 -- one transaction per change --> DB[(PostgreSQL)]
+  Sec -- accounts and sessions --> DB
   Store -- REST --> Sec
   API -- live updates --> Store
   ERP[ERP or scripts] -- API token --> Sec
@@ -111,7 +133,9 @@ flowchart LR
 
 - **One set of rules.** The browser and the server use the same file, [public/shared/model.js](public/shared/model.js), for validation, stacking, inventory and movements.
 - **Inventory comes from the map.** Totals are calculated from the areas, never stored separately. Box counts change only through movements, kept in a numbered ledger that an ERP can sync from.
-- **All or nothing.** A change is applied to a copy of the data and saved only if every part of it is valid.
+- **All or nothing.** A change is applied to a copy of the data, and the rows that differ are saved in one PostgreSQL transaction. If any part fails, nothing changes.
+- **The database checks too.** Foreign keys, unique codes and check constraints back up the rules, and the movement ledger can only be added to.
+- **Fast reads.** The server keeps the current map in memory and writes every change to PostgreSQL first. Run one app server per database: a second one would show old data until its next change.
 
 **Security**
 
@@ -124,8 +148,8 @@ flowchart LR
 **Folders**
 
 ```
-server/   request handling, API, accounts, storage
+server/   request handling, API, accounts, database; migrations/ holds the SQL schema
 public/   the web app; shared/model.js holds the common rules
-test/     data model, label placement, API and security tests
+test/     data model, label placement, API, database and security tests
 docs/     API reference and screenshots
 ```

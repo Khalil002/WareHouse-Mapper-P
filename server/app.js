@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as M from '../public/shared/model.js';
 import { ROOT, loadConfig } from './config.js';
+import { openPool, toApiError } from './pg.js';
 import { openDb } from './db.js';
 import { openAuth, generatePassword } from './auth.js';
 import { openAudit } from './audit.js';
@@ -28,16 +29,16 @@ export const DEMO_ACCOUNTS = [
   { username: 'worker', password: 'Pick-Demo-2026!', role: 'worker', name: 'Demo Worker' },
 ];
 
-function bootstrapAccounts(auth, cfg, log) {
-  if (auth.userCount > 0) return;
+async function bootstrapAccounts(auth, cfg, log) {
+  if (await auth.userCount() > 0) return;
   if (cfg.demoMode) {
-    for (const a of DEMO_ACCOUNTS) auth.createUser({ ...a, mustChangePassword: false, demo: true });
+    for (const a of DEMO_ACCOUNTS) await auth.createUser({ ...a, mustChangePassword: false, demo: true });
     log('[auth] demo mode: created demo accounts "admin" and "worker" (passwords on the sign-in page)');
     return;
   }
   const generated = !cfg.adminPassword;
   const password = cfg.adminPassword || generatePassword();
-  auth.createUser({ username: cfg.adminUsername, name: 'Administrator', password, role: 'admin', mustChangePassword: generated });
+  await auth.createUser({ username: cfg.adminUsername, name: 'Administrator', password, role: 'admin', mustChangePassword: generated });
   if (generated) {
     log([
       '',
@@ -55,13 +56,18 @@ function bootstrapAccounts(auth, cfg, log) {
   }
 }
 
-export function createServer(overrides = {}) {
+/** Connects to the database, then builds the server. Call `close()` to stop everything. */
+export async function createServer(overrides = {}) {
   const cfg = loadConfig(overrides);
   const log = overrides.quiet ? () => {} : console.log;
-  const db = openDb(cfg.dataFile, { seedDemo: cfg.demoMode || cfg.seedDemo });
-  const auth = openAuth(cfg.authFile, { idleHours: cfg.sessionIdleHours, maxDays: cfg.sessionMaxDays });
-  const audit = openAudit(cfg.auditFile);
-  bootstrapAccounts(auth, cfg, log);
+  const pool = await openPool(cfg);
+  let db;
+  const audit = openAudit(pool);
+  const auth = openAuth(pool, { idleHours: cfg.sessionIdleHours, maxDays: cfg.sessionMaxDays });
+  try {
+    db = await openDb(pool, { seedDemo: cfg.demoMode || cfg.seedDemo });
+    await bootstrapAccounts(auth, cfg, log);
+  } catch (e) { await pool.end(); throw e; }
 
   const clients = new Set();
   const bootId = Math.random().toString(36).slice(2);
@@ -81,14 +87,10 @@ export function createServer(overrides = {}) {
     fetch(cfg.webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ event: 'movements.created', movements }) })
       .catch((e) => console.warn(`[webhook] ${e.message}`));
   }
-  /** Runs `fn` on a draft copy; commits, persists and broadcasts only if it succeeds. */
-  function mutate(kind, fn) {
-    const draft = M.clone(db.state);
-    const result = fn(draft);
-    db.replace(draft);
-    broadcast(kind);
-    return result;
-  }
+  /** Runs `fn` on a draft; saves and broadcasts only if all of it succeeds. */
+  const mutate = (kind, fn) => db.mutate(fn, () => broadcast(kind));
+  /** Replaces all data with what `build` returns. */
+  const replace = (kind, build) => db.replace(build, () => broadcast(kind));
 
   // Dev live reload: browsers reload when a file under public/ changes.
   let watcher = null;
@@ -105,13 +107,12 @@ export function createServer(overrides = {}) {
   // Demo: put the sample data back (and drop visitor-made accounts) every N minutes.
   let resetTimer = null;
   if (cfg.demoMode && cfg.demoResetMinutes > 0) {
-    resetTimer = setInterval(() => {
-      const next = M.demoState();
-      next.revision = db.state.revision + 1;
-      db.replace(next);
-      auth.removeNonDemoUsers();
-      audit.log('demo.reset');
-      broadcast('reset');
+    resetTimer = setInterval(async () => {
+      try {
+        await replace('reset', M.demoState);
+        await auth.removeNonDemoUsers();
+        await audit.log('demo.reset');
+      } catch (e) { console.warn(`[demo] reset failed: ${e.message}`); }
     }, cfg.demoResetMinutes * 60e3);
     resetTimer.unref();
   }
@@ -124,7 +125,7 @@ export function createServer(overrides = {}) {
     routes.push({ method, re, keys, handler });
   };
   authRoutes(route, { auth, audit, cfg, cookieFor, clearCookie, loginLimiter, ipLimiter, ipOf, demoAccounts: DEMO_ACCOUNTS.map(({ username, password, role }) => ({ username, password, role })) });
-  dataRoutes(route, { db, mutate, broadcast, notifyWebhook, cfg });
+  dataRoutes(route, { db, mutate, replace, notifyWebhook, cfg });
 
   /* -------------------------- helpers --------------------------- */
   const send = (res, status, body, headers = {}) => {
@@ -167,7 +168,18 @@ export function createServer(overrides = {}) {
   }
 
   /* ------------------------- request flow ------------------------ */
-  const server = http.createServer(async (req, res) => {
+  /** Answers with the error, whether it came from the model, the database or a bug. */
+  function failWith(res, err) {
+    const e = err instanceof M.ModelError ? err : toApiError(err);
+    if (!e || e.status >= 500) console.error(err);
+    if (res.headersSent) return res.destroy();
+    if (!e) return fail(res, 500, 'internal', 'Internal server error');
+    return fail(res, e.status, e.code, e.message, e.retryAfter ? { 'retry-after': String(e.retryAfter) } : {});
+  }
+
+  const server = http.createServer((req, res) => { handle(req, res).catch((e) => failWith(res, e)); });
+
+  async function handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const { pathname } = url;
     securityHeaders(res, { https: isHttps(req, cfg) });
@@ -177,7 +189,7 @@ export function createServer(overrides = {}) {
     if (!pathname.startsWith('/api/')) {
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
       if (PROTECTED_PAGES(pathname)) {
-        const s = auth.session(cookieToken);
+        const s = await auth.session(cookieToken);
         if (!s || s.user.mustChangePassword) {
           res.writeHead(302, { location: '/login.html', 'cache-control': 'no-store' });
           return res.end();
@@ -207,10 +219,10 @@ export function createServer(overrides = {}) {
     const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     let actor = null;
     if (bearer) {
-      actor = auth.token(bearer);
+      actor = await auth.token(bearer);
       if (!actor) return fail(res, 401, 'invalid_token', 'Unknown or revoked API token');
     } else {
-      actor = auth.session(cookieToken);
+      actor = await auth.session(cookieToken);
     }
     const unsafe = !['GET', 'HEAD'].includes(req.method);
 
@@ -261,14 +273,23 @@ export function createServer(overrides = {}) {
         if (out && out.download) return send(res, 200, out.download, { 'content-disposition': 'attachment; filename="warehouse-snapshot.json"' });
         return send(res, status, out);
       } catch (e) {
-        if (e instanceof M.ModelError) return fail(res, e.status, e.code, e.message, e.retryAfter ? { 'retry-after': String(e.retryAfter) } : {});
-        console.error(e);
-        return fail(res, 500, 'internal', 'Internal server error');
+        return failWith(res, e);
       }
     }
     return fail(res, 404, 'not_found', `No route ${req.method} ${pathname}`);
-  });
+  }
 
-  server.on('close', () => { watcher?.close(); clearInterval(resetTimer); auth.flush(); for (const c of clients) c.end(); });
-  return { server, db, auth, cfg };
+  server.on('close', () => { watcher?.close(); clearInterval(resetTimer); for (const c of clients) c.end(); });
+
+  /** Stops accepting requests, lets the current change finish, then disconnects. */
+  async function close() {
+    const stopped = new Promise((r) => { server.close(r); });
+    server.closeIdleConnections();
+    for (const c of clients) c.end();
+    await Promise.race([stopped, new Promise((r) => { setTimeout(r, 3000).unref(); })]);
+    server.closeAllConnections();
+    await db.idle();
+    await pool.end();
+  }
+  return { server, db, auth, cfg, close };
 }

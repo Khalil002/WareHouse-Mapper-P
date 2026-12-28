@@ -1,21 +1,27 @@
 # One-command demo:  docker compose up --build   →   http://localhost:8080
 # Sign in with a demo account shown on the sign-in page.
+# For real use, put your settings in a file named .env next to this one (see README.md).
 services:
   warehouse-mapper:
     build: .
     image: warehouse-mapper:latest
+    depends_on:
+      db:
+        condition: service_healthy
     ports:
       - "8080:8080"
     environment:
-      DEMO_MODE: "1"            # sample warehouses + demo accounts "admin" and "worker"
-      DEMO_RESET_MINUTES: "60"  # put the sample data back every hour (0 = never)
-      # Production instead of demo: remove DEMO_MODE and set
-      # ADMIN_USERNAME: admin
-      # ADMIN_PASSWORD: change-me-to-something-long
-      # COOKIE_SECURE: "1"        # behind HTTPS
-      # TRUST_PROXY: "1"          # behind a reverse proxy that sets X-Forwarded-*
-    volumes:
-      - warehouse-data:/data
+      DEMO_MODE: "${DEMO_MODE:-1}"                     # sample warehouses + demo accounts "admin" and "worker"
+      DEMO_RESET_MINUTES: "${DEMO_RESET_MINUTES:-60}"  # demo only: put the sample data back every hour (0 = never)
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-0}"             # 1 behind HTTPS
+      TRUST_PROXY: "${TRUST_PROXY:-0}"                 # 1 behind a reverse proxy that sets X-Forwarded-*
+      WEBHOOK_URL: "${WEBHOOK_URL:-}"
+      PGHOST: db
+      PGDATABASE: warehouse
+      PGUSER: warehouse
+      PGPASSWORD: "${POSTGRES_PASSWORD:-warehouse-demo}"
     read_only: true
     tmpfs:
       - /tmp
@@ -25,5 +31,23 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  # Reachable only by the app: no port is published.
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: warehouse
+      POSTGRES_USER: warehouse
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-warehouse-demo}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "warehouse", "-d", "warehouse"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
 volumes:
-  warehouse-data:
+  postgres-data:

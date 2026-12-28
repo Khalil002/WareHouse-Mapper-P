@@ -1,16 +1,15 @@
-// Accounts, sign-in sessions and API tokens. Zero dependencies.
+// Accounts, sign-in sessions and API tokens, stored in PostgreSQL.
 //
 // - Passwords: scrypt (N=2^15, r=8, p=1) with a per-user salt; compared in constant time.
 // - Sessions: 256-bit random tokens in an HttpOnly cookie. Only a SHA-256 of the token is stored,
-//   so a leaked auth.json cannot be replayed. Each session carries its own CSRF token and
+//   so a leaked database cannot be replayed. Each session carries its own CSRF token and
 //   expires after an idle period and an absolute lifetime.
 // - API tokens (for an ERP or scripts): "wmp_" + 256 random bits, shown once, stored hashed,
 //   scoped read or read-write, revocable.
 // - Accounts can only be created by an admin. The first admin is created at first boot.
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { ModelError } from '../public/shared/model.js';
+import { transaction } from './pg.js';
 
 const USER_RE = /^[a-z0-9._-]{3,32}$/;
 const ROLES = ['admin', 'worker'];
@@ -21,7 +20,6 @@ const SCRYPT = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const randomToken = (bytes = 32) => crypto.randomBytes(bytes).toString('base64url');
-const now = () => Date.now();
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   return { salt, hash: crypto.scryptSync(String(password), salt, 64, SCRYPT).toString('hex') };
@@ -42,78 +40,70 @@ export function checkPasswordPolicy(password, username = '') {
   if (new Set(p).size < 4) throw new ModelError('The password needs more variety', 400, 'weak_password');
 }
 
+const iso = (d) => (d ? d.toISOString() : null);
 const publicUser = (u) => ({
-  id: u.id, username: u.username, name: u.name, role: u.role, demo: Boolean(u.demo),
-  mustChangePassword: Boolean(u.mustChangePassword), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt || null,
+  id: u.id, username: u.username, name: u.name, role: u.role, demo: u.demo,
+  mustChangePassword: u.must_change_password, createdAt: iso(u.created_at), lastLoginAt: iso(u.last_login_at),
 });
-const publicToken = (t) => ({ id: t.id, name: t.name, scope: t.scope, prefix: t.prefix, createdAt: t.createdAt, createdBy: t.createdBy, lastUsedAt: t.lastUsedAt || null });
+const publicToken = (t) => ({ id: t.id, name: t.name, scope: t.scope, prefix: t.prefix, createdAt: iso(t.created_at), createdBy: t.created_by, lastUsedAt: iso(t.last_used_at) });
 
-export function openAuth(file, { idleHours = 12, maxDays = 7 } = {}) {
-  let data = { users: [], sessions: [], tokens: [] };
-  if (fs.existsSync(file)) data = { users: [], sessions: [], tokens: [], ...JSON.parse(fs.readFileSync(file, 'utf8')) };
+export function openAuth(pool, { idleHours = 12, maxDays = 7 } = {}) {
   const IDLE = idleHours * 3600e3;
   const MAX = maxDays * 864e5;
 
-  let saveTimer = null;
-  const save = () => {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 1), { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  };
-  // last-seen times change on every request: write those lazily
-  const saveSoon = () => { if (!saveTimer) saveTimer = setTimeout(save, 5000).unref?.() ?? null; };
-
-  const prune = () => {
-    const t = now();
-    data.sessions = data.sessions.filter((s) => s.expires > t && t - s.lastSeen < IDLE && data.users.some((u) => u.id === s.userId));
-  };
-  const findUser = (id) => {
-    const u = data.users.find((x) => x.id === id);
+  /** Loads a user and locks the row until the transaction ends. */
+  const lockUser = async (c, id) => {
+    const u = (await c.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [id])).rows[0];
     if (!u) throw new ModelError('User not found', 404, 'not_found');
     return u;
   };
-  const adminCount = () => data.users.filter((u) => u.role === 'admin').length;
+  // Locks every admin first, so two requests at once can't remove the last two admins.
+  const lockAdmins = async (c) => (await c.query("SELECT id FROM users WHERE role = 'admin' ORDER BY id FOR UPDATE")).rowCount;
   const guardDemo = (u, what) => { if (u.demo) throw new ModelError(`Demo accounts can't be ${what}`, 403, 'demo_protected'); };
+  const guardLastAdmin = (u, admins) => { if (u.role === 'admin' && admins === 1) throw new ModelError('There must be at least one admin', 400, 'last_admin'); };
 
-  const newSession = (user, meta = {}) => {
+  /** Starts a session (always a new token: no session fixation) and clears out expired ones. */
+  const newSession = async (c, user, meta = {}) => {
     const token = randomToken();
-    prune();
-    const t = now();
-    data.sessions.push({ id: sha256(token), userId: user.id, csrf: randomToken(24), createdAt: t, lastSeen: t, expires: t + MAX, ip: meta.ip || '', ua: String(meta.ua || '').slice(0, 160) });
-    return token;
+    const csrf = randomToken(24);
+    const t = Date.now();
+    await c.query('DELETE FROM sessions WHERE expires_at <= $1 OR last_seen <= $2', [new Date(t), new Date(t - IDLE)]);
+    await c.query(
+      'INSERT INTO sessions (token_hash, user_id, csrf, created_at, last_seen, expires_at, ip, user_agent) VALUES ($1, $2, $3, $4, $4, $5, $6, $7)',
+      [sha256(token), user.id, csrf, new Date(t), new Date(t + MAX), meta.ip || '', String(meta.ua || '').slice(0, 160)],
+    );
+    return { token, csrf, user: publicUser(user) };
   };
 
   return {
-    get userCount() { return data.users.length; },
     sessionMaxAgeSeconds: Math.floor(MAX / 1000),
+    userCount: async () => (await pool.query('SELECT count(*) AS n FROM users')).rows[0].n,
 
     /* ---------------- accounts ---------------- */
-    listUsers: () => data.users.map(publicUser),
+    listUsers: async () => (await pool.query('SELECT * FROM users ORDER BY ord')).rows.map(publicUser),
 
-    createUser({ username, name, password, role = 'worker', mustChangePassword = true, demo = false }) {
+    async createUser({ username, name, password, role = 'worker', mustChangePassword = true, demo = false }) {
       const uname = String(username || '').trim().toLowerCase();
       if (!USER_RE.test(uname)) throw new ModelError('Username: 3 to 32 characters (letters, digits, . _ -)', 400, 'bad_username');
-      if (data.users.some((u) => u.username === uname)) throw new ModelError(`User ${uname} already exists`, 409, 'conflict');
       if (!ROLES.includes(role)) throw new ModelError('role must be admin or worker', 400, 'bad_role');
       checkPasswordPolicy(password, uname);
-      const user = {
-        id: `us_${crypto.randomBytes(8).toString('hex')}`, username: uname, name: String(name || uname).trim().slice(0, 80) || uname,
-        role, ...hashPassword(password), mustChangePassword: Boolean(mustChangePassword), demo: Boolean(demo), createdAt: new Date().toISOString(),
-      };
-      data.users.push(user);
-      save();
-      return publicUser(user);
+      const { salt, hash } = hashPassword(password);
+      const { rows } = await pool.query(
+        `INSERT INTO users (id, username, name, role, salt, hash, must_change_password, demo)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (username) DO NOTHING RETURNING *`,
+        [`us_${crypto.randomBytes(8).toString('hex')}`, uname, String(name || uname).trim().slice(0, 80) || uname, role, salt, hash, Boolean(mustChangePassword), Boolean(demo)],
+      );
+      if (!rows.length) throw new ModelError(`User ${uname} already exists`, 409, 'conflict');
+      return publicUser(rows[0]);
     },
 
-    updateUser(id, input = {}) {
-      const user = findUser(id);
+    updateUser: (id, input = {}) => transaction(pool, async (c) => {
+      const admins = await lockAdmins(c);
+      const user = await lockUser(c, id);
       if (input.role !== undefined && input.role !== user.role) {
         guardDemo(user, 'changed');
         if (!ROLES.includes(input.role)) throw new ModelError('role must be admin or worker', 400, 'bad_role');
-        if (user.role === 'admin' && adminCount() === 1) throw new ModelError('There must be at least one admin', 400, 'last_admin');
+        guardLastAdmin(user, admins);
         user.role = input.role;
       }
       if (input.name !== undefined) user.name = String(input.name).trim().slice(0, 80) || user.username;
@@ -121,118 +111,105 @@ export function openAuth(file, { idleHours = 12, maxDays = 7 } = {}) {
         guardDemo(user, 'changed');
         checkPasswordPolicy(input.password, user.username);
         Object.assign(user, hashPassword(input.password));
-        user.mustChangePassword = input.mustChangePassword !== false; // an admin reset forces a change at next sign-in
-        data.sessions = data.sessions.filter((s) => s.userId !== id); // and signs them out everywhere
+        user.must_change_password = input.mustChangePassword !== false; // an admin reset forces a change at next sign-in
+        await c.query('DELETE FROM sessions WHERE user_id = $1', [id]); // and signs them out everywhere
       }
-      save();
+      await c.query('UPDATE users SET role = $2, name = $3, salt = $4, hash = $5, must_change_password = $6 WHERE id = $1', [id, user.role, user.name, user.salt, user.hash, user.must_change_password]);
       return publicUser(user);
-    },
+    }),
 
-    deleteUser(id, actorUserId) {
-      const user = findUser(id);
+    /** Their sessions and API tokens go with them. */
+    deleteUser: (id, actorUserId) => transaction(pool, async (c) => {
+      const admins = await lockAdmins(c);
+      const user = await lockUser(c, id);
       if (id === actorUserId) throw new ModelError("You can't delete your own account", 400, 'self_delete');
       guardDemo(user, 'deleted');
-      if (user.role === 'admin' && adminCount() === 1) throw new ModelError('There must be at least one admin', 400, 'last_admin');
-      data.users = data.users.filter((u) => u !== user);
-      data.sessions = data.sessions.filter((s) => s.userId !== id);
-      data.tokens = data.tokens.filter((t) => t.createdById !== id);
-      save();
+      guardLastAdmin(user, admins);
+      await c.query('DELETE FROM users WHERE id = $1', [id]);
       return { deleted: id };
-    },
+    }),
 
-    /** Removes accounts that are not demo accounts (demo reset). */
-    removeNonDemoUsers() {
-      const keep = new Set(data.users.filter((u) => u.demo).map((u) => u.id));
-      data.users = data.users.filter((u) => keep.has(u.id));
-      data.sessions = data.sessions.filter((s) => keep.has(s.userId));
-      data.tokens = [];
-      save();
-    },
+    /** Removes accounts that are not demo accounts, and every API token (demo reset). */
+    removeNonDemoUsers: () => transaction(pool, async (c) => {
+      await c.query('DELETE FROM users WHERE NOT demo');
+      await c.query('DELETE FROM api_tokens');
+    }),
 
     /* ---------------- sign-in ---------------- */
-    /** Checks a password; returns { token, csrf, user } for a fresh session, or throws. */
-    login(username, password, meta = {}) {
+    /** Checks the password and starts a session, or throws. */
+    async login(username, password, meta = {}) {
       const uname = String(username || '').trim().toLowerCase();
-      const user = data.users.find((u) => u.username === uname);
+      const user = USER_RE.test(uname) ? (await pool.query('SELECT * FROM users WHERE username = $1', [uname])).rows[0] : null;
       const ok = user ? verifyPassword(user, password) : (verifyPassword(DUMMY, password), false);
       if (!ok) throw new ModelError('Wrong username or password', 401, 'bad_credentials');
-      user.lastLoginAt = new Date().toISOString();
-      const token = newSession(user, meta); // always a new token: no session fixation
-      save();
-      const s = data.sessions[data.sessions.length - 1];
-      return { token, csrf: s.csrf, user: publicUser(user) };
+      return transaction(pool, async (c) => {
+        // The hash is checked again in case the password was changed or the account deleted meanwhile.
+        const { rows } = await c.query('UPDATE users SET last_login_at = now() WHERE id = $1 AND hash = $2 RETURNING *', [user.id, user.hash]);
+        if (!rows.length) throw new ModelError('Wrong username or password', 401, 'bad_credentials');
+        return newSession(c, rows[0], meta);
+      });
     },
 
     /** Changes the signed-in user's password; ends their other sessions and rotates this one. */
-    changeOwnPassword(session, current, next, meta = {}) {
-      const user = findUser(session.user.id);
+    changeOwnPassword: (session, current, next, meta = {}) => transaction(pool, async (c) => {
+      const user = await lockUser(c, session.user.id);
       guardDemo(user, 'changed');
       if (!verifyPassword(user, current)) throw new ModelError('Your current password is wrong', 400, 'bad_credentials');
       if (current === next) throw new ModelError('Choose a password different from the current one', 400, 'weak_password');
       checkPasswordPolicy(next, user.username);
-      Object.assign(user, hashPassword(next));
-      user.mustChangePassword = false;
-      data.sessions = data.sessions.filter((s) => s.userId !== user.id);
-      const token = newSession(user, meta);
-      save();
-      const s = data.sessions[data.sessions.length - 1];
-      return { token, csrf: s.csrf, user: publicUser(user) };
-    },
+      Object.assign(user, hashPassword(next), { must_change_password: false });
+      await c.query('UPDATE users SET salt = $2, hash = $3, must_change_password = false WHERE id = $1', [user.id, user.salt, user.hash]);
+      await c.query('DELETE FROM sessions WHERE user_id = $1', [user.id]);
+      return newSession(c, user, meta);
+    }),
 
-    logout(token) {
-      if (!token) return;
-      const id = sha256(token);
-      const before = data.sessions.length;
-      data.sessions = data.sessions.filter((s) => s.id !== id);
-      if (before !== data.sessions.length) save();
+    async logout(token) {
+      if (token) await pool.query('DELETE FROM sessions WHERE token_hash = $1', [sha256(token)]);
     },
 
     /** The session for a cookie token, or null. Slides the idle timeout. */
-    session(token) {
+    async session(token) {
       if (!token) return null;
       const id = sha256(token);
-      const s = data.sessions.find((x) => x.id === id);
-      const t = now();
-      if (!s || s.expires <= t || t - s.lastSeen >= IDLE) return null;
-      const user = data.users.find((u) => u.id === s.userId);
-      if (!user) return null;
-      if (t - s.lastSeen > 60e3) { s.lastSeen = t; saveSoon(); }
-      return { kind: 'session', sessionId: s.id, csrf: s.csrf, user: publicUser(user) };
+      const t = Date.now();
+      const s = (await pool.query(
+        'SELECT u.*, s.csrf, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > $2 AND s.last_seen > $3',
+        [id, new Date(t), new Date(t - IDLE)],
+      )).rows[0];
+      if (!s) return null;
+      if (t - s.last_seen > 60e3) await pool.query('UPDATE sessions SET last_seen = $2 WHERE token_hash = $1', [id, new Date(t)]);
+      return { kind: 'session', sessionId: id, csrf: s.csrf, user: publicUser(s) };
     },
 
     /* ---------------- API tokens ---------------- */
-    listTokens: () => data.tokens.map(publicToken),
+    listTokens: async () => (await pool.query('SELECT * FROM api_tokens ORDER BY ord')).rows.map(publicToken),
 
-    createToken({ name, scope = 'read' }, creator) {
+    async createToken({ name, scope = 'read' }, creator) {
       const label = String(name || '').trim().slice(0, 60);
       if (!label) throw new ModelError('Give the token a name, such as "ERP"', 400, 'bad_name');
       if (!SCOPES.includes(scope)) throw new ModelError('scope must be read or read-write', 400, 'bad_scope');
       const secret = `wmp_${randomToken(32)}`;
-      const t = { id: `tk_${crypto.randomBytes(6).toString('hex')}`, name: label, scope, prefix: secret.slice(0, 10), hash: sha256(secret), createdAt: new Date().toISOString(), createdBy: creator.username, createdById: creator.id };
-      data.tokens.push(t);
-      save();
-      return { ...publicToken(t), token: secret }; // the only time the secret is shown
+      const { rows } = await pool.query(
+        'INSERT INTO api_tokens (id, name, scope, prefix, token_hash, created_by, created_by_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
+        [`tk_${crypto.randomBytes(6).toString('hex')}`, label, scope, secret.slice(0, 10), sha256(secret), creator.username, creator.id],
+      );
+      return { ...publicToken(rows[0]), token: secret }; // the only time the secret is shown
     },
 
-    revokeToken(id) {
-      const before = data.tokens.length;
-      data.tokens = data.tokens.filter((t) => t.id !== id);
-      if (before === data.tokens.length) throw new ModelError('Token not found', 404, 'not_found');
-      save();
+    async revokeToken(id) {
+      const r = await pool.query('DELETE FROM api_tokens WHERE id = $1', [id]);
+      if (!r.rowCount) throw new ModelError('Token not found', 404, 'not_found');
       return { deleted: id };
     },
 
     /** The API token for a bearer secret, or null. */
-    token(secret) {
+    async token(secret) {
       if (!secret || !secret.startsWith('wmp_')) return null;
-      const h = sha256(secret);
-      const t = data.tokens.find((x) => x.hash === h);
+      const t = (await pool.query('SELECT * FROM api_tokens WHERE token_hash = $1', [sha256(secret)])).rows[0];
       if (!t) return null;
-      if (!t.lastUsedAt || now() - Date.parse(t.lastUsedAt) > 60e3) { t.lastUsedAt = new Date().toISOString(); saveSoon(); }
+      if (!t.last_used_at || Date.now() - t.last_used_at > 60e3) await pool.query('UPDATE api_tokens SET last_used_at = now() WHERE id = $1', [t.id]);
       return { kind: 'token', tokenId: t.id, scope: t.scope, user: { id: t.id, username: `token:${t.name}`, role: 'integration' } };
     },
-
-    flush: () => { if (saveTimer) save(); },
   };
 }
 

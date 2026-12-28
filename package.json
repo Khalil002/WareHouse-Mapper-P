@@ -8,10 +8,13 @@
   },
   "scripts": {
     "start": "node server/index.js",
-    "demo": "DEMO_MODE=1 DATA_DIR=./data-demo node server/index.js",
-    "dev": "DEMO_MODE=1 DATA_DIR=./data-demo node --watch server/index.js --live-reload",
-    "test": "node --test test/*.test.js",
+    "demo": "DEMO_MODE=1 node server/index.js",
+    "dev": "DEMO_MODE=1 node --watch server/index.js --live-reload",
+    "test": "node scripts/test.mjs",
     "build:vendor": "node scripts/build-vendor.mjs"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

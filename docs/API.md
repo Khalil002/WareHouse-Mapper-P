@@ -133,4 +133,4 @@ An area left with 0 boxes after a movement is deleted; the movement response lis
 - Floors may have their own size: `width` and `length` on a floor (in `POST /warehouses`, `PATCH /warehouses/:id` floors[] or `POST /warehouses/:id/floors`); `null` means the floor uses the warehouse size.
 - Doors (marked areas on a floor, not stock): `GET /doors?warehouse=MAIN`, `POST /doors` `{ warehouseId, floorId, x, y, width, depth, height?, label? }`, `PUT /doors/:id`, `DELETE /doors/:id`. Snapshots carry `doors` and `settings.doorColor`.
 - `PUT /settings` `{ "doorColor": "#facc15" }` → the colour every door uses. No product may use it (400 `reserved_color`), and it can't be set to a colour a product already uses (409).
-- `GET /health` → `{ ok, schemaVersion, revision, lastSeq, authRequired, integrityProblems }`.
+- `GET /health` → `{ ok, schemaVersion, revision, demo }`, or `503 database_unavailable` if the database can't be reached.

@@ -10,14 +10,11 @@ const list = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boole
 
 /** Builds the config; `overrides` (used by tests) win over the environment. */
 export function loadConfig(overrides = {}, env = process.env) {
-  const dataDir = overrides.dataDir || env.DATA_DIR || path.join(ROOT, 'data');
   return {
     port: int(env.PORT, 8080),
     host: env.HOST || '0.0.0.0',
-    dataDir,
-    dataFile: path.join(dataDir, 'warehouse.json'),
-    authFile: path.join(dataDir, 'auth.json'),
-    auditFile: path.join(dataDir, 'audit.log'),
+    // PostgreSQL. If empty, the standard PGHOST, PGPORT, PGUSER, PGPASSWORD and PGDATABASE apply.
+    databaseUrl: env.DATABASE_URL || '',
 
     // Demo mode: sample data plus two well-known, protected demo accounts.
     demoMode: bool(env.DEMO_MODE),

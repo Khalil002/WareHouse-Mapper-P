@@ -1,17 +1,19 @@
 // Entry point: `node server/index.js` (or `npm start`).
 import { createServer } from './app.js';
 
-const { server, cfg, auth } = createServer();
+const { server, cfg, close } = await createServer().catch((e) => {
+  console.error(e.message);
+  process.exit(1);
+});
 server.listen(cfg.port, cfg.host, () => {
   console.log(`WarehouseMapper on http://localhost:${cfg.port}${cfg.demoMode ? '  [demo mode]' : ''}${cfg.liveReload ? '  [live reload]' : ''}`);
 });
 
-// Finish in-flight requests and flush pending writes on shutdown (docker stop sends SIGTERM).
+// Finish the requests in progress before stopping (docker stop sends SIGTERM).
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => {
-    auth.flush();
-    server.close(() => process.exit(0));
-    server.closeAllConnections?.();
-    setTimeout(() => process.exit(0), 3000).unref();
+  process.on(sig, async () => {
+    setTimeout(() => process.exit(1), 8000).unref();
+    await close().catch((e) => console.error(e.message));
+    process.exit(0);
   });
 }
