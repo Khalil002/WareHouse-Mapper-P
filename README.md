@@ -1,20 +1,21 @@
 # WarehouseMapper
 
-## 1. What it is
+## 1. Introduction
 
-A lightweight web app that shows where every box of product sits in a warehouse, in **2D and 3D**. Search for a product and see straight away which warehouse, floor and spot it is in.
+WareHouseMapper is a lightweight web app that shows where every box of product sits in a warehouse, in **2D and 3D**. Search for a product and see straight away which warehouse, floor and spot it is in.
 
 I built it for a real store; this repository is the public demo, with sample data.
 
 ![3D view of the Store Warehouse](docs/screenshots/map-3d.jpg)
 
-- **2D and 3D map** of several warehouses and floors. Drag boxes onto the floor; they snap to their neighbours and stack like shelves.
-- **Readable labels** with product code and quantity, even when boxes are stacked. Double-click a box to highlight it.
-- **Group moves.** In 2D, hold Shift and drag to select several areas, then move them together.
-- **Search** by code or description, with totals per warehouse.
-- **Inventory that always matches the map.** Every change in box count is recorded as a movement.
-- **Live updates** in every open browser, on desktop and phone.
-- **CSV import and export**, plus a [REST API](docs/API.md) for connecting an ERP.
+Features:
+- 2D and 3D map of several warehouses and floors.
+- Drag and drop box areas onto the floor then add the product and quantity.
+- Add/Remove products in the products tab
+- Search by code or product name
+- Inventory tab that lists the total ammount of product in every warehouse or in each warehouse
+- CSV import and export
+- [REST API](docs/API.md) for connecting an ERP.
 
 ## 2. Demo
 
